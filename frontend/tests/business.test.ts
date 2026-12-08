@@ -9,7 +9,8 @@ import * as apply from '../src/domain/apply'
 import * as giveback from '../src/domain/giveback'
 import * as drill from '../src/domain/drill'
 import * as exportMod from '../src/domain/export'
-import { filterRows } from '../src/api/local-service'
+import * as unload from '../src/domain/unload'
+import { filterRows, runAction } from '../src/api/local-service'
 import type { EntryRow } from '../src/data/types'
 
 describe('气象预警 - 装备准备联动', () => {
@@ -148,5 +149,141 @@ describe('演练记录', () => {
     const snap = drill.domainSnapshot(rows)
     expect(snap.evaluation['优']).toBe(1)
     expect(snap.evaluation['良']).toBe(1)
+  })
+})
+
+// 撤载簿验收场景：原车防A-001撤下6箱（4箱贴防A-002预留签、2箱小车防A-003应急拆运），
+// 1箱包装破损由小车办退回，小车返仓交回空箱后核销。
+const UL_ROWS: EntryRow[] = [
+  { id: 1, status: '待装车', pending: true, abnormal: false, 撤载单号: 'UL-001', 车牌号: '防A-001', 撤下物资: '编织沙袋50kg', 撤载箱数: '4', 已签收箱数: '4', 签收人: '王强', 承运车牌: '防A-002', 处置方式: '等整车配齐', 铅封号: 'QF-8801', 车牌联号: '', 破箱数: '0', 空箱交回: '否', 备注: '' },
+  { id: 2, status: '已出门', pending: true, abnormal: false, 撤载单号: 'UL-002', 车牌号: '防A-001', 撤下物资: '编织沙袋50kg', 撤载箱数: '2', 已签收箱数: '2', 签收人: '王强', 承运车牌: '防A-003', 处置方式: '应急拆运', 铅封号: '', 车牌联号: 'WB-3312', 破箱数: '0', 空箱交回: '否', 备注: '' },
+  { id: 3, status: '已退回', pending: true, abnormal: true, 撤载单号: 'UL-003', 车牌号: '防A-001', 撤下物资: '编织沙袋50kg', 撤载箱数: '1', 已签收箱数: '1', 签收人: '王强', 承运车牌: '防A-003', 处置方式: '破损退回', 铅封号: '', 车牌联号: '', 破箱数: '1', 空箱交回: '否', 备注: '' },
+  { id: 4, status: '待签收', pending: true, abnormal: false, 撤载单号: 'UL-004', 车牌号: '防A-001', 撤下物资: '救生衣', 撤载箱数: '3', 已签收箱数: '0', 签收人: '', 承运车牌: '', 处置方式: '', 铅封号: '', 车牌联号: '', 破箱数: '0', 空箱交回: '否', 备注: '' },
+  { id: 5, status: '已签收', pending: true, abnormal: false, 撤载单号: 'UL-005', 车牌号: '防A-005', 撤下物资: '救生衣', 撤载箱数: '3', 已签收箱数: '3', 签收人: '王强', 承运车牌: '', 处置方式: '', 铅封号: '', 车牌联号: '', 破箱数: '0', 空箱交回: '否', 备注: '' },
+  { id: 6, status: '待签收', pending: true, abnormal: false, 撤载单号: 'UL-006', 车牌号: '防A-005', 撤下物资: '帐篷', 撤载箱数: '2', 已签收箱数: '0', 签收人: '', 承运车牌: '防A-002', 处置方式: '等整车配齐', 铅封号: '', 车牌联号: '', 破箱数: '0', 空箱交回: '否', 备注: '' },
+]
+
+describe('撤载簿 - 一车多笔批量撤下与逐条签收', () => {
+  it('同一车牌的多笔撤载单应归集到一起', () => {
+    expect(unload.notesOfPlate(UL_ROWS, '防A-001').length).toBe(4)
+    expect(unload.notesOfPlate(UL_ROWS, '防A-005').length).toBe(2)
+  })
+
+  it('待签收的单可以按实卸件数签收', () => {
+    const result = unload.signOffNote(UL_ROWS[3], 3, '王强')
+    expect(result.ok).toBe(true)
+  })
+
+  it('实卸件数超过撤载箱数应拒绝签收', () => {
+    expect(unload.signOffNote(UL_ROWS[3], 5, '王强').ok).toBe(false)
+    expect(unload.signOffNote(UL_ROWS[3], 3, '').ok).toBe(false)
+  })
+
+  it('非待签收状态不能重复签收', () => {
+    expect(unload.signOffNote(UL_ROWS[0], 1, '王强').ok).toBe(false)
+  })
+
+  it('撤载箱数、签收数与破箱数应联动校验', () => {
+    expect(unload.validate({ 撤载单号: 'UL-1', 车牌号: '防A-001', 撤下物资: '沙袋', 撤载箱数: '6', 已签收箱数: '7' }).some((m) => m.includes('已签收箱数'))).toBe(true)
+    expect(unload.validate({ 撤载单号: '', 车牌号: '防A-001', 撤下物资: '', 撤载箱数: '0' }).length).toBeGreaterThanOrEqual(3)
+    expect(unload.validate({ 撤载单号: 'UL-1', 车牌号: '防A-001', 撤下物资: '沙袋', 撤载箱数: '6' }).length).toBe(0)
+  })
+})
+
+describe('撤载簿 - 应急拆运与按车牌查配载', () => {
+  const SIGNED_SIX: EntryRow = { id: 9, status: '已签收', pending: true, abnormal: false, 撤载单号: 'UL-000', 车牌号: '防A-001', 撤下物资: '编织沙袋50kg', 撤载箱数: '6', 已签收箱数: '6', 签收人: '王强', 承运车牌: '防A-002', 处置方式: '等整车配齐', 铅封号: '', 车牌联号: '', 破箱数: '0', 空箱交回: '否', 备注: '' }
+
+  it('小车应急拆运2箱后，余4箱仍挂原预留', () => {
+    const result = unload.splitForEmergency(SIGNED_SIX, 2, '防A-003')
+    expect(result.ok).toBe(true)
+    expect(result.parent?.撤载箱数).toBe('4')
+    expect(result.parent?.已签收箱数).toBe('4')
+    expect(result.child?.承运车牌).toBe('防A-003')
+    expect(result.child?.处置方式).toBe('应急拆运')
+    expect(result.child?.撤载箱数).toBe('2')
+  })
+
+  it('未签收不能拆运，也不能把预留拆光', () => {
+    expect(unload.splitForEmergency(UL_ROWS[3], 1, '防A-003').ok).toBe(false)
+    expect(unload.splitForEmergency(SIGNED_SIX, 6, '防A-003').ok).toBe(false)
+  })
+
+  it('按车牌查：预留签给防A-002的4箱车到即装，不用等货', () => {
+    const plan = unload.planForPlate(UL_ROWS, '防A-002')
+    expect(plan.loadable.some((i) => i.note === 'UL-001' && i.boxes === 4)).toBe(true)
+  })
+
+  it('按车牌查：货还在原车上没卸完，后到的防A-002要等货', () => {
+    const plan = unload.planForPlate(UL_ROWS, '防A-002')
+    expect(plan.waitingForGoods.some((i) => i.note === 'UL-006' && i.boxes === 2)).toBe(true)
+  })
+
+  it('按车牌查：小车不能动他车预留，未派车的签收箱才可装', () => {
+    const plan = unload.planForPlate(UL_ROWS, '防A-003')
+    expect(plan.reservedElsewhere.some((i) => i.note === 'UL-001' && i.holder === '防A-002')).toBe(true)
+    expect(plan.loadable.some((i) => i.note === 'UL-005' && i.boxes === 3)).toBe(true)
+  })
+
+  it('包装破损的一箱由承运小车防A-003办退回', () => {
+    const plan = unload.planForPlate(UL_ROWS, '防A-003')
+    expect(plan.returns.some((i) => i.note === 'UL-003' && i.boxes === 1)).toBe(true)
+    expect(unload.returnVehicleFor(UL_ROWS[2])).toBe('防A-003')
+    expect(unload.returnVehicleFor(UL_ROWS[4])).toBe('防A-005')
+  })
+
+  it('只有待装车且派了车的单才能出门，出门后重送撤载通知', () => {
+    expect(unload.departCheck(UL_ROWS[3]).ok).toBe(false)
+    const departed = unload.departCheck(UL_ROWS[0])
+    expect(departed.ok).toBe(true)
+    expect(departed.message).toContain('撤载通知已重送')
+  })
+})
+
+describe('撤载簿 - 三张实物单核销', () => {
+  it('小车空箱未交回时，其装货联还等着交，不能核销', () => {
+    const recon = unload.reconcileNote(UL_ROWS, 'UL-002')
+    expect(recon.ok).toBe(false)
+    expect(recon.pendingSlips).toContain('UL-002')
+  })
+
+  it('空箱交回后可核销，但空箱不会恢复成可派的救灾品', () => {
+    const returned = UL_ROWS.map((row) => (row.撤载单号 === 'UL-002' ? { ...row, 空箱交回: '是' } : row))
+    const recon = unload.reconcileNote(returned, 'UL-002')
+    expect(recon.ok).toBe(true)
+    expect(recon.pendingSlips).not.toContain('UL-002')
+    expect(recon.restocked).toBe(0)
+  })
+
+  it('走整车配齐的单缺铅封号不能核销', () => {
+    const noSeal = UL_ROWS.map((row) => (row.撤载单号 === 'UL-001' ? { ...row, status: '已出门', 铅封号: '' } : row))
+    const recon = unload.reconcileNote(noSeal, 'UL-001')
+    expect(recon.missingDocs.some((doc) => doc.includes('铅封号'))).toBe(true)
+  })
+
+  it('车辆未实际出门的单不能核销', () => {
+    const recon = unload.reconcileNote(UL_ROWS, 'UL-001')
+    expect(recon.ok).toBe(false)
+    expect(recon.missingDocs.some((doc) => doc.includes('未实际出门'))).toBe(true)
+  })
+
+  it('在库可再派箱数只算已签收未离库的完好箱', () => {
+    expect(unload.dispatchableBoxes(UL_ROWS)).toBe(7)
+    const snap = unload.domainSnapshot(UL_ROWS)
+    expect(snap.stagedBoxes).toBe(7)
+    expect(snap.brokenBoxes).toBe(1)
+    expect(snap.pendingSlips).toBe(1)
+  })
+})
+
+describe('车辆管理 - 撤载联动', () => {
+  it('车上还有撤载单待仓库签收的车辆不能恢复待命', () => {
+    const blocked = runAction('vehicle', 1, '提交应急车辆')
+    expect(blocked.ok).toBe(false)
+    expect(blocked.message).toContain('撤载')
+  })
+
+  it('没有待签收撤载单的车辆可以正常确认', () => {
+    const allowed = runAction('vehicle', 3, '提交应急车辆')
+    expect(allowed.ok).toBe(true)
   })
 })

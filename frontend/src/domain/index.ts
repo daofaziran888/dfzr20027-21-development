@@ -14,6 +14,7 @@ import * as warn from './warn'
 import * as drill from './drill'
 import * as contact from './contact'
 import * as vehicle from './vehicle'
+import * as unload from './unload'
 import * as medicine from './medicine'
 import * as duty from './duty'
 import * as draft from './draft'
@@ -36,6 +37,7 @@ const DOMAINS = {
   drill,
   contact,
   vehicle,
+  unload,
   medicine,
   duty,
   draft,
